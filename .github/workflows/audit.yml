@@ -1,0 +1,28 @@
+name: Audit
+
+# Supply-chain gate (Security.md §5): scans dependencies for security
+# advisories, disallowed licenses, banned crates, and untrusted sources.
+# Also runs weekly so newly-disclosed advisories are caught without a commit.
+on:
+  push:
+    paths:
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - "deny.toml"
+      - ".github/workflows/audit.yml"
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays, 06:00 UTC
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources

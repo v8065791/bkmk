@@ -1,0 +1,42 @@
+# cargo-deny policy (run in CI by .github/workflows/audit.yml).
+# Locally: `cargo install cargo-deny && cargo deny check`.
+
+[advisories]
+version = 2
+# Fail on any RUSTSEC advisory (vulnerability or unmaintained) and on crates
+# pinned to a version the author has yanked.
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# Derived from the actual dependency tree (352 crates): every SPDX expression
+# in the graph is satisfied by this permissive set. `AND` components (ISC,
+# Unicode-3.0, Unicode-DFS-2016) are listed explicitly. Retighten if a new
+# dependency pulls in something copyleft.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "ISC",
+    "BSD-3-Clause",
+    "Zlib",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CDLA-Permissive-2.0",
+    "WTFPL",
+]
+
+[bans]
+# Duplicate versions are noise in a young tree; revisit if it grows.
+multiple-versions = "allow"
+# bkmk is deliberately all-rustls (see Cargo.toml). Ban the OpenSSL C stack so a
+# transitive dependency can't quietly reintroduce it and break static builds.
+deny = [
+    { name = "openssl" },
+    { name = "openssl-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,0 +1,18 @@
+#!/bin/sh
+# Local CI gate. Blocks a push if formatting, lints, or tests fail, so problems
+# surface here instead of on a remote runner. Mirrors .github/workflows/ci.yml.
+#
+# Enable once per clone:  git config core.hooksPath .githooks
+# Bypass in an emergency: git push --no-verify
+set -e
+
+echo "pre-push: cargo fmt --check"
+cargo fmt --all -- --check
+
+echo "pre-push: cargo clippy -D warnings"
+cargo clippy --all-targets --all-features -- -D warnings
+
+echo "pre-push: cargo test"
+cargo test --all-features
+
+echo "pre-push: OK"
