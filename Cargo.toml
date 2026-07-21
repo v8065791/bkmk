@@ -1,0 +1,60 @@
+[package]
+name = "bkmk"
+version = "0.1.0"
+edition = "2021"
+description = "A keyboard-driven TUI bookmark manager with folders, tags, image previews and browser import"
+license = "MIT"
+repository = ""
+readme = "README.md"
+
+[[bin]]
+name = "bkmk"
+path = "src/main.rs"
+
+[dependencies]
+# TUI + input
+ratatui = "0.30"
+crossterm = "0.29"
+# default features pull in the `chafa` C library; we only need the pure-Rust
+# backends (Kitty / iTerm2 / Sixel via icy_sixel / unicode half-blocks).
+ratatui-image = { version = "11", default-features = false, features = ["crossterm"] }
+tui-input = "0.15"
+
+# Storage: bundled sqlite (+FTS5), no external database, no CGO
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+
+# Scraping + linkding REST client: blocking HTTP with pure-Rust TLS
+# (no tokio, no OpenSSL). `json` adds send_json/read_json for the API.
+ureq = { version = "3", features = ["rustls", "json"] }
+scraper = "0.24"
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "gif",
+    "webp",
+    "bmp",
+    "ico",
+] }
+
+# Import / serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# URL parsing + sanitization
+url = "2"
+
+# Cross-platform "open URL in browser"
+open = "5"
+
+# CLI + plumbing
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+anyhow = "1"
+thiserror = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
