@@ -186,7 +186,9 @@ fn hash_str(s: &str) -> String {
 // ---- small scraper helpers ---------------------------------------------
 
 fn sel(s: &str) -> Selector {
-    // Selectors here are all static and known-valid.
+    // Every caller passes a string literal, all of which are valid CSS, so this
+    // parse is infallible by construction.
+    #[allow(clippy::expect_used)]
     Selector::parse(s).expect("static selector")
 }
 

@@ -1,0 +1,4 @@
+# unwrap_used / expect_used are denied crate-wide (see [lints.clippy] in
+# Cargo.toml). Test modules assert with unwrap/expect freely, so exempt them.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

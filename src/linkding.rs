@@ -685,7 +685,10 @@ impl Store for LinkdingStore {
             anyhow::bail!("empty folder name");
         }
         let mut new_path = old_path.clone();
-        *new_path.last_mut().unwrap() = seg;
+        let Some(last) = new_path.last_mut() else {
+            anyhow::bail!("folder id {id} resolves to an empty path");
+        };
+        *last = seg;
 
         let affected: Vec<(i64, Vec<String>)> = {
             let c = self.cache.borrow();

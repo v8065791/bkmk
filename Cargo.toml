@@ -52,9 +52,21 @@ dirs = "6"
 anyhow = "1"
 thiserror = "2"
 
+[lints.clippy]
+# bkmk keeps production code free of unwrap/expect (see clippy.toml, which still
+# permits both inside #[cfg(test)]). The two genuinely-infallible prod sites are
+# annotated inline with a justification.
+unwrap_used = "deny"
+expect_used = "deny"
+
 [profile.release]
-opt-level = "z"
+# opt-level 3, not "z": the README sells "fast", and "z" disables vectorization
+# and most inlining. lto + a single codegen unit already keep the binary small.
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+# A panic aborts rather than unwinds; the TUI installs a panic hook
+# (tui.rs) that restores the terminal *before* the abort, so this never
+# leaves the shell in raw mode.
 panic = "abort"
