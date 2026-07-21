@@ -3,6 +3,7 @@
 //! Running with no subcommand launches the TUI. Subcommands provide scriptable
 //! import / add / scrape operations over the same database.
 
+mod browsers;
 mod config;
 mod db;
 mod export;
@@ -40,6 +41,19 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Import bookmarks straight from an installed browser's own profile,
+    /// without exporting first.
+    ImportBrowser {
+        /// Which browser to read.
+        browser: browsers::Browser,
+        /// Explicit profile directory (Firefox) or the bookmarks file itself.
+        /// Auto-detected from the system's default profile if omitted.
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        /// Parse and report, but do not write to the database.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Add a single bookmark, scraping its title/description/preview image.
     Add {
         /// The URL to bookmark.
@@ -57,8 +71,30 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
-    /// Print all bookmarks as plain text.
-    List,
+    /// Print all bookmarks.
+    List {
+        #[arg(long, default_value = "text")]
+        format: OutputFormat,
+    },
+    /// Full-text search over title, description and url.
+    Search {
+        query: String,
+        #[arg(long, default_value = "text")]
+        format: OutputFormat,
+    },
+    /// Show one bookmark's full details.
+    Show {
+        id: i64,
+        #[arg(long, default_value = "text")]
+        format: OutputFormat,
+    },
+    /// Delete a bookmark.
+    Delete { id: i64 },
+    /// Manage tags.
+    Tags {
+        #[command(subcommand)]
+        action: TagsCommand,
+    },
     /// Export everything to a file (folders + tags preserved).
     Export {
         /// Output path; `.json` → Firefox JSON, otherwise Netscape HTML.
@@ -83,18 +119,48 @@ enum Command {
     },
 }
 
+/// Output shape for commands that print bookmarks or tags.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
+/// Tag maintenance subcommands.
+#[derive(Subcommand)]
+enum TagsCommand {
+    /// List every tag with its bookmark count.
+    List {
+        #[arg(long, default_value = "text")]
+        format: OutputFormat,
+    },
+    /// Rename a tag everywhere it's used (merges into `new` if it already exists).
+    Rename { old: String, new: String },
+    /// Remove a tag from every bookmark that has it.
+    Delete { name: String },
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         None | Some(Command::Tui) => tui::run(),
         Some(Command::Import { file, dry_run }) => cmd_import(&file, dry_run),
+        Some(Command::ImportBrowser {
+            browser,
+            profile,
+            dry_run,
+        }) => cmd_import_browser(browser, profile, dry_run),
         Some(Command::Add {
             url,
             tags,
             no_scrape,
         }) => cmd_add(&url, &tags, no_scrape),
         Some(Command::Scrape { all }) => cmd_scrape(all),
-        Some(Command::List) => cmd_list(),
+        Some(Command::List { format }) => cmd_list(format),
+        Some(Command::Search { query, format }) => cmd_search(&query, format),
+        Some(Command::Show { id, format }) => cmd_show(id, format),
+        Some(Command::Delete { id }) => cmd_delete(id),
+        Some(Command::Tags { action }) => cmd_tags(action),
         Some(Command::Export { file }) => cmd_export(&file),
         Some(Command::Doctor) => cmd_doctor(),
         Some(Command::Config {
@@ -304,15 +370,130 @@ fn mask_token(token: &str) -> String {
     format!("{head}…({n} chars)")
 }
 
-fn cmd_list() -> Result<()> {
+fn cmd_list(format: OutputFormat) -> Result<()> {
     let store = open_store()?;
-    for b in store.all_bookmarks()? {
-        let tags = if b.tags.is_empty() {
-            String::new()
-        } else {
-            format!(" #{}", b.tags.join(" #"))
-        };
-        println!("{}\n    {}{}", b.label(), b.url, tags);
+    print_bookmarks(&store.all_bookmarks()?, format)
+}
+
+fn cmd_search(query: &str, format: OutputFormat) -> Result<()> {
+    let store = open_store()?;
+    print_bookmarks(&store.search(query)?, format)
+}
+
+/// Shared renderer for anything that prints a list of bookmarks.
+fn print_bookmarks(bookmarks: &[model::Bookmark], format: OutputFormat) -> Result<()> {
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(bookmarks)?),
+        OutputFormat::Text => {
+            for b in bookmarks {
+                let tags = if b.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" #{}", b.tags.join(" #"))
+                };
+                println!("[{}] {}\n    {}{}", b.id, b.label(), b.url, tags);
+            }
+        }
     }
+    Ok(())
+}
+
+fn cmd_show(id: i64, format: OutputFormat) -> Result<()> {
+    let store = open_store()?;
+    let bm = store
+        .get_bookmark(id)?
+        .with_context(|| format!("no bookmark with id {id}"))?;
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&bm)?),
+        OutputFormat::Text => {
+            println!("{}", bm.label());
+            println!("  id:          {}", bm.id);
+            println!("  url:         {}", bm.url);
+            if !bm.description.is_empty() {
+                println!("  description: {}", bm.description);
+            }
+            if !bm.tags.is_empty() {
+                println!("  tags:        #{}", bm.tags.join(" #"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_delete(id: i64) -> Result<()> {
+    let store = open_store()?;
+    store.delete_bookmark(id)?;
+    println!("Deleted {id}");
+    Ok(())
+}
+
+fn cmd_tags(action: TagsCommand) -> Result<()> {
+    let store = open_store()?;
+    match action {
+        TagsCommand::List { format } => {
+            let tags = store.all_tags()?;
+            match format {
+                OutputFormat::Json => {
+                    let items: Vec<_> = tags
+                        .iter()
+                        .map(|(name, count)| serde_json::json!({"name": name, "count": count}))
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&items)?);
+                }
+                OutputFormat::Text => {
+                    for (name, count) in tags {
+                        println!("{name:<24} {count}");
+                    }
+                }
+            }
+        }
+        TagsCommand::Rename { old, new } => {
+            store.rename_tag(&old, &new)?;
+            println!("Renamed #{old} -> #{new}");
+        }
+        TagsCommand::Delete { name } => {
+            store.delete_tag(&name)?;
+            println!("Deleted tag #{name}");
+        }
+    }
+    Ok(())
+}
+
+/// Import straight from an installed browser's own profile: locate its
+/// bookmarks source (auto-detected, or `--profile`), then run it through the
+/// same [`import::apply`] path a file-based import uses.
+fn cmd_import_browser(
+    browser: browsers::Browser,
+    profile: Option<PathBuf>,
+    dry_run: bool,
+) -> Result<()> {
+    let source = browsers::locate(browser, profile.as_deref())
+        .with_context(|| format!("locating {} bookmarks", browser.name()))?;
+    println!(
+        "Reading {} bookmarks from {}",
+        browser.name(),
+        source.display()
+    );
+    let items = browsers::read(browser, &source)
+        .with_context(|| format!("reading {}", source.display()))?;
+    println!("Found {} bookmark(s).", items.len());
+    if dry_run {
+        for it in &items {
+            let path = it.folders.join("/");
+            println!("  [{}] {}  {}", path, it.title, it.url);
+        }
+        return Ok(());
+    }
+    let store = open_store()?;
+    let stats = import::apply(store.as_ref(), &items, |done, total| {
+        if done == total || done % 25 == 0 {
+            eprint!("\r  importing {done}/{total}…");
+        }
+    })?;
+    eprintln!("\r{:40}", "");
+    println!(
+        "Imported: {} added, {} updated, {} skipped (unsafe/invalid), {} failed.",
+        stats.added, stats.updated, stats.skipped, stats.failed
+    );
     Ok(())
 }

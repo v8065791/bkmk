@@ -69,6 +69,22 @@ pub trait Store {
     /// Rename a tag everywhere it appears, merging into `new` if it already
     /// exists.
     fn rename_tag(&self, old: &str, new: &str) -> Result<()>;
+    /// Remove a tag from every bookmark that currently has it. A default
+    /// method: it needs no backend-specific SQL/API call, only
+    /// `bookmarks_with_tag` + `set_tags`, which every backend already
+    /// implements.
+    fn delete_tag(&self, name: &str) -> Result<()> {
+        let target = name.trim().to_lowercase();
+        for b in self.bookmarks_with_tag(name)? {
+            let remaining: Vec<String> = b
+                .tags
+                .into_iter()
+                .filter(|t| t.trim().to_lowercase() != target)
+                .collect();
+            self.set_tags(b.id, &remaining)?;
+        }
+        Ok(())
+    }
 
     /// Re-read from the underlying source, discarding cached state. No-op for
     /// backends that don't cache (sqlite); linkding re-fetches from the server

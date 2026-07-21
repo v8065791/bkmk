@@ -1,5 +1,7 @@
 //! Domain types shared between storage, import, scraping and the TUI.
 
+use serde::Serialize;
+
 /// A folder in the bookmark tree. `parent_id == None` means a top-level folder.
 #[derive(Debug, Clone)]
 pub struct Folder {
@@ -9,7 +11,7 @@ pub struct Folder {
 }
 
 /// A single bookmark.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Bookmark {
     pub id: i64,
     pub url: String,
