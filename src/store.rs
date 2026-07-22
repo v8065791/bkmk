@@ -33,6 +33,9 @@ pub trait Store {
     // ---- folders ----
     fn folder_tree(&self) -> Result<Vec<FolderNode>>;
     fn folder_for_path(&self, path: &[String]) -> Result<Option<i64>>;
+    /// Stable folder path for a bookmark, suitable for snapshots across
+    /// backend cache rebuilds where synthetic ids may change.
+    fn folder_path_for_bookmark(&self, id: i64) -> Result<Option<Vec<String>>>;
     fn create_folder(&self, parent_id: Option<i64>, name: &str) -> Result<i64>;
     fn rename_folder(&self, id: i64, name: &str) -> Result<()>;
     fn delete_folder(&self, id: i64) -> Result<()>;
@@ -118,6 +121,9 @@ impl Store for Db {
     }
     fn folder_for_path(&self, path: &[String]) -> Result<Option<i64>> {
         Db::folder_for_path(self, path)
+    }
+    fn folder_path_for_bookmark(&self, id: i64) -> Result<Option<Vec<String>>> {
+        Db::folder_path_for_bookmark(self, id)
     }
     fn create_folder(&self, parent_id: Option<i64>, name: &str) -> Result<i64> {
         Db::create_folder(self, parent_id, name)

@@ -7,6 +7,8 @@
 //! - `bookmarks_fts`  FTS5 index over title/description/url kept in sync by
 //!   triggers, used for fast search.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -95,6 +97,8 @@ impl Db {
     pub fn open(path: &std::path::Path) -> Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("opening database at {}", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .context("setting sqlite busy timeout")?;
         // `journal_mode=WAL` returns a row, so it must go through execute_batch
         // rather than pragma_update.
         conn.execute_batch("PRAGMA journal_mode=WAL;")
@@ -152,6 +156,30 @@ impl Db {
             parent = Some(self.create_folder(parent, seg)?);
         }
         Ok(parent)
+    }
+
+    pub fn folder_path_for_bookmark(&self, bookmark_id: i64) -> Result<Option<Vec<String>>> {
+        let mut current: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT folder_id FROM bookmarks WHERE id = ?1",
+                params![bookmark_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut path = Vec::new();
+        while let Some(id) = current {
+            let (name, parent) = self.conn.query_row(
+                "SELECT name, parent_id FROM folders WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )?;
+            path.push(name);
+            current = parent;
+        }
+        path.reverse();
+        Ok((!path.is_empty()).then_some(path))
     }
 
     pub fn rename_folder(&self, id: i64, name: &str) -> Result<()> {
@@ -335,43 +363,51 @@ impl Db {
 
     // ---- tags ----------------------------------------------------------
 
-    fn tag_id(&self, name: &str) -> Result<i64> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO tags(name) VALUES (?1)",
-            params![name],
-        )?;
-        let id =
-            self.conn
-                .query_row("SELECT id FROM tags WHERE name = ?1", params![name], |r| {
-                    r.get(0)
-                })?;
-        Ok(id)
-    }
-
     /// Replace the full tag set of a bookmark. Tag names are normalized
     /// (trimmed, lowercased, commas stripped) and de-duplicated.
     pub fn set_tags(&self, bookmark_id: i64, tags: &[String]) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM bookmark_tags WHERE bookmark_id = ?1",
-            params![bookmark_id],
-        )?;
-        let mut seen = std::collections::BTreeSet::new();
-        for raw in tags {
-            let name = normalize_tag(raw);
-            if name.is_empty() || !seen.insert(name.clone()) {
-                continue;
-            }
-            let tid = self.tag_id(&name)?;
+        // SAVEPOINT composes with the importer's outer bulk transaction.
+        self.conn.execute_batch("SAVEPOINT bkmk_set_tags")?;
+        let result = (|| -> Result<()> {
             self.conn.execute(
-                "INSERT OR IGNORE INTO bookmark_tags(bookmark_id, tag_id) VALUES (?1, ?2)",
-                params![bookmark_id, tid],
+                "DELETE FROM bookmark_tags WHERE bookmark_id = ?1",
+                params![bookmark_id],
             )?;
+            let mut seen = std::collections::BTreeSet::new();
+            for raw in tags {
+                let name = normalize_tag(raw);
+                if name.is_empty() || !seen.insert(name.clone()) {
+                    continue;
+                }
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO tags(name) VALUES (?1)",
+                    params![name],
+                )?;
+                let tid = self.conn.query_row(
+                    "SELECT id FROM tags WHERE name = ?1",
+                    params![name],
+                    |r| r.get::<_, i64>(0),
+                )?;
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO bookmark_tags(bookmark_id, tag_id) VALUES (?1, ?2)",
+                    params![bookmark_id, tid],
+                )?;
+            }
+            self.conn.execute(
+                "DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM bookmark_tags)",
+                [],
+            )?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.conn.execute_batch("RELEASE bkmk_set_tags")?,
+            Err(e) => {
+                let _ = self
+                    .conn
+                    .execute_batch("ROLLBACK TO bkmk_set_tags; RELEASE bkmk_set_tags");
+                return Err(e);
+            }
         }
-        // Remove tags that no longer refer to anything.
-        self.conn.execute(
-            "DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM bookmark_tags)",
-            [],
-        )?;
         Ok(())
     }
 
@@ -399,40 +435,38 @@ impl Db {
         if new.is_empty() {
             anyhow::bail!("empty tag name");
         }
-        let Some(old_id) = self.find_tag(&old)? else {
+        let tx = self.conn.unchecked_transaction()?;
+        let find = |name: &str| -> rusqlite::Result<Option<i64>> {
+            tx.query_row("SELECT id FROM tags WHERE name = ?1", params![name], |r| {
+                r.get(0)
+            })
+            .optional()
+        };
+        let Some(old_id) = find(&old)? else {
             return Ok(());
         };
-        match self.find_tag(&new)? {
+        match find(&new)? {
             Some(new_id) if new_id != old_id => {
                 // Merge: repoint links, skipping ones that would duplicate.
-                self.conn.execute(
+                tx.execute(
                     "UPDATE OR IGNORE bookmark_tags SET tag_id = ?2 WHERE tag_id = ?1",
                     params![old_id, new_id],
                 )?;
-                self.conn.execute(
+                tx.execute(
                     "DELETE FROM bookmark_tags WHERE tag_id = ?1",
                     params![old_id],
                 )?;
-                self.conn
-                    .execute("DELETE FROM tags WHERE id = ?1", params![old_id])?;
+                tx.execute("DELETE FROM tags WHERE id = ?1", params![old_id])?;
             }
             _ => {
-                self.conn.execute(
+                tx.execute(
                     "UPDATE tags SET name = ?2 WHERE id = ?1",
                     params![old_id, new],
                 )?;
             }
         }
+        tx.commit()?;
         Ok(())
-    }
-
-    fn find_tag(&self, name: &str) -> Result<Option<i64>> {
-        Ok(self
-            .conn
-            .query_row("SELECT id FROM tags WHERE name = ?1", params![name], |r| {
-                r.get(0)
-            })
-            .optional()?)
     }
 
     pub fn all_tags(&self) -> Result<Vec<(String, i64)>> {

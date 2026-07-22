@@ -11,6 +11,7 @@
 //! ```
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -82,20 +83,39 @@ pub fn save_settings(s: &Settings) -> Result<()> {
     if let Some(t) = &s.linkding_token {
         out.push_str(&format!("linkding_token={t}\n"));
     }
-    fs::write(&path, out).with_context(|| format!("writing {}", path.display()))?;
-    restrict_perms(&path);
+    write_private(&path, out.as_bytes())?;
     Ok(())
 }
 
-/// Best-effort `chmod 0600` so the token is not world/group readable.
-fn restrict_perms(path: &Path) {
+/// Create/truncate a secret file with owner-only permissions from the first
+/// instant it exists; never write broadly and tighten permissions afterwards.
+fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        // Existing files retain their old mode, so enforce it before writing.
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restricting {}", path.display()))?;
+        file.write_all(contents)
+            .with_context(|| format!("writing {}", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing {}", path.display()))?;
+        Ok(())
     }
     #[cfg(not(unix))]
-    let _ = path;
+    {
+        fs::write(path, contents).with_context(|| format!("writing {}", path.display()))
+    }
 }
 
 /// Resolve the active backend. Precedence: environment variables override the

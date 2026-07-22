@@ -19,7 +19,7 @@
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -125,7 +125,7 @@ struct DeletedBookmark {
     title: String,
     description: String,
     tags: Vec<String>,
-    folder_id: Option<i64>,
+    folder_path: Option<Vec<String>>,
 }
 
 /// A row in the left sidebar.
@@ -139,6 +139,7 @@ enum Sidebar {
 
 /// A finished background scrape job.
 struct JobDone {
+    generation: u64,
     bookmark_id: i64,
     title: Option<String>,
     description: String,
@@ -169,6 +170,7 @@ struct App {
     jobs_tx: Sender<JobDone>,
     jobs_rx: Receiver<JobDone>,
     pending_jobs: usize,
+    generation: u64,
     /// Bookmark ids we have already kicked off an auto-preview fetch for, so we
     /// don't re-request on every selection change.
     preview_requested: std::collections::HashSet<i64>,
@@ -202,6 +204,7 @@ impl App {
             jobs_tx,
             jobs_rx,
             pending_jobs: 0,
+            generation: 0,
             preview_requested: std::collections::HashSet::new(),
             marked: std::collections::HashSet::new(),
             undo: None,
@@ -336,6 +339,7 @@ impl App {
     fn spawn_scrape(&mut self, bookmark_id: i64, url: String) {
         let tx = self.jobs_tx.clone();
         let image_dir = self.image_dir.clone();
+        let generation = self.generation;
         self.pending_jobs += 1;
         std::thread::spawn(move || {
             let done = match scrape::fetch_metadata(&url) {
@@ -344,6 +348,7 @@ impl App {
                         .image_url
                         .and_then(|img| scrape::cache_image(&img, &image_dir).ok());
                     JobDone {
+                        generation,
                         bookmark_id,
                         title: (!meta.title.is_empty()).then_some(meta.title),
                         description: meta.description,
@@ -353,6 +358,7 @@ impl App {
                     }
                 }
                 Err(e) => JobDone {
+                    generation,
                     bookmark_id,
                     title: None,
                     description: String::new(),
@@ -379,12 +385,14 @@ impl App {
         let tx = self.jobs_tx.clone();
         let image_dir = self.image_dir.clone();
         let trusted = self.db.trusted_image_host();
+        let generation = self.generation;
         self.pending_jobs += 1;
         std::thread::spawn(move || {
             // The internal-host guard is relaxed only for the configured
             // server's own host; anything else is still fully guarded.
             let image = scrape::cache_image_scoped(&url, &image_dir, trusted.as_deref()).ok();
             let _ = tx.send(JobDone {
+                generation,
                 bookmark_id,
                 title: None,
                 description: String::new(),
@@ -399,6 +407,9 @@ impl App {
         let done: Vec<JobDone> = self.jobs_rx.try_iter().collect();
         for job in done {
             self.pending_jobs = self.pending_jobs.saturating_sub(1);
+            if job.generation != self.generation {
+                continue;
+            }
             if let Some(err) = job.error {
                 self.status = format!("scrape failed: {err}");
                 continue;
@@ -571,31 +582,55 @@ impl App {
             if confirmed {
                 match action {
                     PendingDelete::Bookmark(id) => {
-                        self.undo = Some(self.snapshot(&[id]));
-                        let _ = self.db.delete_bookmark(id);
-                        self.marked.remove(&id);
-                        self.status = "bookmark deleted · u to undo".into();
-                        self.reload_bookmarks_preserve();
+                        match self.snapshot(&[id]).and_then(|items| {
+                            self.db.delete_bookmark(id)?;
+                            Ok(items)
+                        }) {
+                            Ok(items) => {
+                                self.undo = Some(items);
+                                self.marked.remove(&id);
+                                self.status = "bookmark deleted · u to undo".into();
+                                self.reload_bookmarks_preserve();
+                            }
+                            Err(e) => self.status = format!("delete failed: {e:#}"),
+                        }
                     }
                     PendingDelete::Many(ids) => {
-                        self.undo = Some(self.snapshot(&ids));
+                        let snapshots = match self.snapshot(&ids) {
+                            Ok(items) => items,
+                            Err(e) => {
+                                self.status = format!("delete failed before starting: {e:#}");
+                                self.mode = Mode::Normal;
+                                return;
+                            }
+                        };
                         let mut n = 0;
+                        let mut failed = 0;
+                        let mut deleted = Vec::new();
                         for id in &ids {
                             if self.db.delete_bookmark(*id).is_ok() {
                                 n += 1;
+                                if let Some(item) = snapshots.get(n + failed - 1) {
+                                    deleted.push(item.clone());
+                                }
+                            } else {
+                                failed += 1;
                             }
                             self.marked.remove(id);
                         }
-                        self.status = format!("deleted {n} bookmark(s) · u to undo");
+                        self.undo = (!deleted.is_empty()).then_some(deleted);
+                        self.status = format!("deleted {n}; {failed} failed · u to undo");
                         self.reload_sidebar();
                         self.reload_bookmarks();
                     }
-                    PendingDelete::Folder(id) => {
-                        let _ = self.db.delete_folder(id);
-                        self.status = "folder deleted".into();
-                        self.reload_sidebar();
-                        self.reload_bookmarks();
-                    }
+                    PendingDelete::Folder(id) => match self.db.delete_folder(id) {
+                        Ok(()) => {
+                            self.status = "folder deleted".into();
+                            self.reload_sidebar();
+                            self.reload_bookmarks();
+                        }
+                        Err(e) => self.status = format!("delete failed: {e:#}"),
+                    },
                 }
             } else {
                 self.status = "cancelled".into();
@@ -734,13 +769,26 @@ impl App {
         };
         let mut restored = 0;
         for it in &items {
+            let folder_id = match &it.folder_path {
+                Some(path) => match self.db.folder_for_path(path) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        self.status = format!("undo failed resolving folder: {e:#}");
+                        continue;
+                    }
+                },
+                None => None,
+            };
             match self
                 .db
-                .upsert_bookmark(it.folder_id, &it.url, &it.title, &it.description)
+                .upsert_bookmark(folder_id, &it.url, &it.title, &it.description)
             {
                 Ok((id, _)) => {
                     if !it.tags.is_empty() {
-                        let _ = self.db.set_tags(id, &it.tags);
+                        if let Err(e) = self.db.set_tags(id, &it.tags) {
+                            self.status = format!("restored bookmark but tags failed: {e:#}");
+                            continue;
+                        }
                     }
                     restored += 1;
                 }
@@ -755,16 +803,20 @@ impl App {
     }
 
     /// Snapshot bookmarks so a delete can be undone.
-    fn snapshot(&self, ids: &[i64]) -> Vec<DeletedBookmark> {
-        let folder_id = self.selected_folder_id();
+    fn snapshot(&self, ids: &[i64]) -> anyhow::Result<Vec<DeletedBookmark>> {
         ids.iter()
-            .filter_map(|id| self.db.get_bookmark(*id).ok().flatten())
-            .map(|b| DeletedBookmark {
-                url: b.url,
-                title: b.title,
-                description: b.description,
-                tags: b.tags,
-                folder_id,
+            .map(|id| {
+                let b = self
+                    .db
+                    .get_bookmark(*id)?
+                    .context("bookmark disappeared before delete")?;
+                Ok(DeletedBookmark {
+                    url: b.url,
+                    title: b.title,
+                    description: b.description,
+                    tags: b.tags,
+                    folder_path: self.db.folder_path_for_bookmark(*id)?,
+                })
             })
             .collect()
     }
@@ -805,10 +857,14 @@ impl App {
                     .map(normalize_tag)
                     .filter(|t| !t.is_empty())
                     .collect();
-                let _ = self.db.set_tags(id, &tags);
-                self.reload_sidebar();
-                self.reload_bookmarks_preserve();
-                self.status = "tags updated".into();
+                match self.db.set_tags(id, &tags) {
+                    Ok(()) => {
+                        self.reload_sidebar();
+                        self.reload_bookmarks_preserve();
+                        self.status = "tags updated".into();
+                    }
+                    Err(e) => self.status = format!("tag update failed: {e:#}"),
+                }
             }
             InputKind::MoveBookmarks(ids) => {
                 // An empty path moves to Unfiled; otherwise the "a/b/c" path is
@@ -826,9 +882,12 @@ impl App {
                 match folder {
                     Ok(fid) => {
                         let mut n = 0;
+                        let mut failed = 0;
                         for id in &ids {
                             if self.db.set_folder(*id, fid).is_ok() {
                                 n += 1;
+                            } else {
+                                failed += 1;
                             }
                         }
                         self.marked.clear();
@@ -839,7 +898,7 @@ impl App {
                         } else {
                             segments.join("/")
                         };
-                        self.status = format!("moved {n} bookmark(s) to {dest}");
+                        self.status = format!("moved {n} to {dest}; {failed} failed");
                     }
                     Err(e) => self.status = format!("move failed: {e}"),
                 }
@@ -854,15 +913,18 @@ impl App {
                     self.status = "no tags given".into();
                 } else {
                     let mut n = 0;
+                    let mut failed = 0;
                     for id in &ids {
                         if self.db.add_tags(*id, &tags).is_ok() {
                             n += 1;
+                        } else {
+                            failed += 1;
                         }
                     }
                     self.marked.clear();
                     self.reload_sidebar();
                     self.reload_bookmarks_preserve();
-                    self.status = format!("tagged {n} bookmark(s)");
+                    self.status = format!("tagged {n}; {failed} failed");
                 }
             }
             InputKind::RenameTag(old) => {
@@ -917,6 +979,7 @@ impl App {
         }
         match crate::linkding::LinkdingStore::new(&url, &token) {
             Ok(store) => {
+                self.generation = self.generation.wrapping_add(1);
                 self.db = Box::new(store);
                 self.preview_requested.clear();
                 self.status = "linkding configured".into();

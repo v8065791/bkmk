@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
@@ -219,12 +220,15 @@ fn stage_copy(source: &Path, base: &Path) -> Result<Staging> {
         .to_string_lossy()
         .into_owned();
 
-    // A fresh slate: reusing a staging dir left over from an interrupted
-    // prior run could pair a stale -wal against a freshly copied main db and
-    // desync the two, so always start clean.
-    let _ = std::fs::remove_dir_all(base);
     std::fs::create_dir_all(base).with_context(|| format!("creating {}", base.display()))?;
-    restrict_to_owner(base);
+    static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+    let base = base.join(format!(
+        "tmp-import-{}-{}",
+        std::process::id(),
+        NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&base).with_context(|| format!("creating {}", base.display()))?;
+    restrict_to_owner(&base);
 
     std::fs::copy(source, base.join(&db_name))
         .with_context(|| format!("copying {}", source.display()))?;
@@ -239,14 +243,11 @@ fn stage_copy(source: &Path, base: &Path) -> Result<Staging> {
         }
     }
 
-    Ok(Staging {
-        dir: base.to_path_buf(),
-        db_name,
-    })
+    Ok(Staging { dir: base, db_name })
 }
 
 fn read_firefox(source: &Path) -> Result<Vec<ImportItem>> {
-    let base = crate::config::data_dir()?.join("tmp-import");
+    let base = crate::config::data_dir()?;
     let staging = stage_copy(source, &base)?;
     read_places_db(&staging.db_path())
 }

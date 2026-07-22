@@ -9,6 +9,7 @@ mod db;
 mod export;
 mod import;
 mod linkding;
+mod linkding_codec;
 mod model;
 mod sanitize;
 mod scrape;
