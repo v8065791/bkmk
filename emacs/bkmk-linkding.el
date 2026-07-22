@@ -734,6 +734,19 @@ Auth-source takes precedence.  Set this to nil to require auth-source."
 (define-derived-mode bkmk-linkding-preview-mode special-mode "bkmk-preview"
   "Major mode for a Linkding bookmark preview.")
 
+(defun bkmk-linkding--install-evil-bindings ()
+  "Make the package keymaps override Evil's normal-state motions."
+  (when (fboundp 'evil-make-overriding-map)
+    (dolist (map (list bkmk-linkding-sidebar-mode-map
+                       bkmk-linkding-list-mode-map
+                       bkmk-linkding-preview-mode-map))
+      (funcall #'evil-make-overriding-map map 'normal))
+    (when (fboundp 'evil-normalize-keymaps)
+      (funcall #'evil-normalize-keymaps))))
+
+(with-eval-after-load 'evil
+  (bkmk-linkding--install-evil-bindings))
+
 (defun bkmk-linkding--make-layout ()
   "Create and return the sidebar, list, and preview windows."
   (delete-other-windows)
