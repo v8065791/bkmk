@@ -31,6 +31,10 @@ Run `M-x bkmk-linkding`. Folder paths are stored as one reserved tag, matching
 the terminal client: `folder.tech.emacs` renders as `tech / emacs`. Ordinary
 Linkding tags remain tags.
 
+Folders start collapsed. Click a folder (or press `RET`) to expand/collapse it,
+show its bookmarks, and restrict the Tags section to tags used in that folder.
+Clicking a tag then shows only matching bookmarks inside the current folder.
+
 ## Keys
 
 | Key | Action |

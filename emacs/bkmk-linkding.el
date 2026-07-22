@@ -81,6 +81,8 @@ Auth-source takes precedence.  Set this to nil to require auth-source."
 (defvar bkmk-linkding--bookmarks nil)
 (defvar bkmk-linkding--filter 'all)
 (defvar bkmk-linkding--filter-value nil)
+(defvar bkmk-linkding--tag-folder-scope nil)
+(defvar bkmk-linkding--expanded-folders nil)
 (defvar bkmk-linkding--last-deleted nil)
 (defvar bkmk-linkding--layout nil)
 (defvar-local bkmk-linkding--preview-bookmark nil)
@@ -88,6 +90,9 @@ Auth-source takes precedence.  Set this to nil to require auth-source."
 (defconst bkmk-linkding--sidebar-buffer "*bkmk folders*")
 (defconst bkmk-linkding--list-buffer "*bkmk linkding*")
 (defconst bkmk-linkding--preview-buffer "*bkmk preview*")
+
+(defvar-keymap bkmk-linkding--sidebar-row-map
+  "<mouse-1>" #'bkmk-linkding-sidebar-click)
 
 (defun bkmk-linkding--origin ()
   "Return the normalized configured server origin."
@@ -250,11 +255,26 @@ Auth-source takes precedence.  Set this to nil to require auth-source."
     (sort paths (lambda (a b) (string-lessp (string-join a "/")
                                           (string-join b "/"))))))
 
+(defun bkmk-linkding--bookmarks-in-scope ()
+  "Return bookmarks in the current folder scope."
+  (cond
+   ((eq bkmk-linkding--tag-folder-scope 'unfiled)
+    (seq-filter (lambda (bookmark)
+                  (null (bkmk-linkding--folder-path bookmark)))
+                bkmk-linkding--bookmarks))
+   (bkmk-linkding--tag-folder-scope
+    (seq-filter (lambda (bookmark)
+                  (bkmk-linkding--path-prefix-p
+                   bkmk-linkding--tag-folder-scope
+                   (bkmk-linkding--folder-path bookmark)))
+                bkmk-linkding--bookmarks))
+   (t bkmk-linkding--bookmarks)))
+
 (defun bkmk-linkding--all-tags ()
-  "Return all ordinary tags in the current collection."
+  "Return ordinary tags in the selected folder scope."
   (sort (delete-dups
          (apply #'append (mapcar #'bkmk-linkding--user-tags
-                                 bkmk-linkding--bookmarks)))
+                                 (bkmk-linkding--bookmarks-in-scope))))
         #'string-lessp))
 
 (defun bkmk-linkding--replace-folder-prefix (path old new)
@@ -262,17 +282,22 @@ Auth-source takes precedence.  Set this to nil to require auth-source."
   (when (equal old (seq-take path (length old)))
     (append new (seq-drop path (length old)))))
 
+(defun bkmk-linkding--path-prefix-p (prefix path)
+  "Return non-nil when PREFIX is an ancestor of or equal to PATH."
+  (and path (equal prefix (seq-take path (length prefix)))))
+
 (defun bkmk-linkding--visible-bookmarks ()
   "Return bookmarks matching the active sidebar filter."
   (pcase bkmk-linkding--filter
     ('folder (seq-filter (lambda (bookmark)
-                           (equal (bkmk-linkding--folder-path bookmark)
-                                  bkmk-linkding--filter-value))
+                           (bkmk-linkding--path-prefix-p
+                            bkmk-linkding--filter-value
+                            (bkmk-linkding--folder-path bookmark)))
                          bkmk-linkding--bookmarks))
     ('tag (seq-filter (lambda (bookmark)
                         (member bkmk-linkding--filter-value
                                 (bkmk-linkding--user-tags bookmark)))
-                      bkmk-linkding--bookmarks))
+                      (bkmk-linkding--bookmarks-in-scope)))
     ('unfiled (seq-filter (lambda (bookmark)
                             (null (bkmk-linkding--folder-path bookmark)))
                           bkmk-linkding--bookmarks))
@@ -310,7 +335,22 @@ Auth-source takes precedence.  Set this to nil to require auth-source."
     (insert label "\n")
     (add-text-properties start (1- (point))
                          `(bkmk-kind ,kind bkmk-value ,value
-                                     mouse-face highlight face ,face))))
+                                     mouse-face highlight
+                                     help-echo "mouse-1: select"
+                                     keymap ,bkmk-linkding--sidebar-row-map
+                                     face ,face))))
+
+(defun bkmk-linkding--folder-has-children-p (path folders)
+  "Return non-nil when PATH has a direct child in FOLDERS."
+  (seq-some (lambda (candidate)
+              (and (= (length candidate) (1+ (length path)))
+                   (equal path (butlast candidate))))
+            folders))
+
+(defun bkmk-linkding--folder-visible-p (path)
+  "Return non-nil when PATH is visible in the collapsed tree."
+  (or (= (length path) 1)
+      (member (butlast path) bkmk-linkding--expanded-folders)))
 
 (defun bkmk-linkding--redraw-sidebar ()
   "Rebuild the folder and tag sidebar."
@@ -322,12 +362,20 @@ Auth-source takes precedence.  Set this to nil to require auth-source."
         (bkmk-linkding--insert-sidebar-row "  All" 'all)
         (bkmk-linkding--insert-sidebar-row "  Unfiled" 'unfiled)
         (insert (propertize "\nFOLDERS\n" 'face 'bold))
-        (dolist (path (bkmk-linkding--all-folders))
-          (bkmk-linkding--insert-sidebar-row
-           (format "%s%s" (make-string (* 2 (1- (length path))) ?\s)
-                   (car (last path)))
-           'folder path 'bkmk-linkding-folder-face))
-        (insert (propertize "\nTAGS\n" 'face 'bold))
+        (let ((folders (bkmk-linkding--all-folders)))
+          (dolist (path folders)
+            (when (bkmk-linkding--folder-visible-p path)
+              (let* ((children (bkmk-linkding--folder-has-children-p path folders))
+                     (expanded (member path bkmk-linkding--expanded-folders))
+                     (marker (cond ((not children) "  ") (expanded "▾ ") (t "▸ "))))
+                (bkmk-linkding--insert-sidebar-row
+                 (format "%s%s%s"
+                         (make-string (* 2 (1- (length path))) ?\s)
+                         marker (car (last path)))
+                 'folder path 'bkmk-linkding-folder-face)))))
+        (insert (propertize
+                 (if bkmk-linkding--tag-folder-scope "\nTAGS IN SELECTION\n" "\nTAGS\n")
+                 'face 'bold))
         (dolist (tag (bkmk-linkding--all-tags))
           (bkmk-linkding--insert-sidebar-row
            (concat "  #" tag) 'tag tag 'bkmk-linkding-tag-face))
@@ -335,16 +383,32 @@ Auth-source takes precedence.  Set this to nil to require auth-source."
         (forward-line 1)))))
 
 (defun bkmk-linkding-sidebar-choose ()
-  "Apply the folder or tag filter at point."
+  "Toggle or apply the folder or tag filter at point."
   (interactive)
   (let ((kind (get-text-property (point) 'bkmk-kind))
         (value (get-text-property (point) 'bkmk-value)))
     (unless kind (user-error "No filter at point"))
+    (pcase kind
+      ('folder
+       (if (member value bkmk-linkding--expanded-folders)
+           (setq bkmk-linkding--expanded-folders
+                 (delete value bkmk-linkding--expanded-folders))
+         (push value bkmk-linkding--expanded-folders))
+       (setq bkmk-linkding--tag-folder-scope value))
+      ('unfiled (setq bkmk-linkding--tag-folder-scope 'unfiled))
+      ('all (setq bkmk-linkding--tag-folder-scope nil)))
     (setq bkmk-linkding--filter kind
           bkmk-linkding--filter-value value)
+    (bkmk-linkding--redraw-sidebar)
     (bkmk-linkding--redraw-list)
     (when-let ((window (get-buffer-window bkmk-linkding--list-buffer)))
       (select-window window))))
+
+(defun bkmk-linkding-sidebar-click (event)
+  "Select the sidebar item clicked by mouse EVENT."
+  (interactive "e")
+  (mouse-set-point event)
+  (bkmk-linkding-sidebar-choose))
 
 (defun bkmk-linkding--sidebar-target ()
   "Return the sidebar target at point as a (KIND . VALUE) pair."
@@ -685,7 +749,11 @@ Auth-source takes precedence.  Set this to nil to require auth-source."
 (defun bkmk-linkding ()
   "Open the Linkding collection in an Elfeed-style three-pane layout."
   (interactive)
-  (setq bkmk-linkding--layout (current-window-configuration))
+  (setq bkmk-linkding--layout (current-window-configuration)
+        bkmk-linkding--expanded-folders nil
+        bkmk-linkding--tag-folder-scope nil
+        bkmk-linkding--filter 'all
+        bkmk-linkding--filter-value nil)
   (with-current-buffer (get-buffer-create bkmk-linkding--sidebar-buffer)
     (bkmk-linkding-sidebar-mode))
   (with-current-buffer (get-buffer-create bkmk-linkding--list-buffer)

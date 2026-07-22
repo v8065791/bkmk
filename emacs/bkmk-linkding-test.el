@@ -46,10 +46,41 @@
           (bkmk-linkding--filter-value '("dev" "rust")))
       (should (equal (bkmk-linkding--visible-bookmarks) (list one))))
     (let ((bkmk-linkding--filter 'tag)
-          (bkmk-linkding--filter-value "lang"))
+          (bkmk-linkding--filter-value "lang")
+          (bkmk-linkding--tag-folder-scope nil))
       (should (= (length (bkmk-linkding--visible-bookmarks)) 2)))
     (let ((bkmk-linkding--filter 'unfiled))
       (should (equal (bkmk-linkding--visible-bookmarks) (list two))))))
+
+(ert-deftest bkmk-linkding-tags-and-tag-filter-honor-folder-scope ()
+  (let* ((rust (bkmk-linkding-test--bookmark
+                1 '("folder.dev.rust" "lang" "systems")))
+         (web (bkmk-linkding-test--bookmark
+               2 '("folder.dev.web" "frontend")))
+         (bkmk-linkding--bookmarks (list rust web))
+         (bkmk-linkding--tag-folder-scope '("dev" "rust")))
+    (should (equal (bkmk-linkding--all-tags) '("lang" "systems")))
+    (let ((bkmk-linkding--filter 'tag)
+          (bkmk-linkding--filter-value "lang"))
+      (should (equal (bkmk-linkding--visible-bookmarks) (list rust))))))
+
+(ert-deftest bkmk-linkding-parent-folder-aggregates-descendants ()
+  (let* ((rust (bkmk-linkding-test--bookmark
+                1 '("folder.dev.rust" "lang")))
+         (web (bkmk-linkding-test--bookmark
+               2 '("folder.dev.web" "frontend")))
+         (other (bkmk-linkding-test--bookmark 3 '("folder.music")))
+         (bkmk-linkding--bookmarks (list rust web other))
+         (bkmk-linkding--filter 'folder)
+         (bkmk-linkding--filter-value '("dev")))
+    (should (equal (bkmk-linkding--visible-bookmarks) (list rust web)))))
+
+(ert-deftest bkmk-linkding-folder-tree-is-collapsed-by-default ()
+  (let ((bkmk-linkding--expanded-folders nil))
+    (should (bkmk-linkding--folder-visible-p '("dev")))
+    (should-not (bkmk-linkding--folder-visible-p '("dev" "rust"))))
+  (let ((bkmk-linkding--expanded-folders '(("dev"))))
+    (should (bkmk-linkding--folder-visible-p '("dev" "rust")))))
 
 (ert-deftest bkmk-linkding-rejects-cross-origin-urls ()
   (let ((bkmk-linkding-url "https://links.example:8443"))
