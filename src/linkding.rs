@@ -30,85 +30,11 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::db::normalize_tag;
+#[cfg(test)]
+use crate::linkding_codec::decode_folder;
+use crate::linkding_codec::{encode_folder, is_folder_tag, partition_tags, slug_segment};
 use crate::model::{Bookmark, Folder, FolderNode};
 use crate::store::Store;
-
-// ---- folder <-> tag codec ----------------------------------------------
-
-/// Reserved tag prefix that marks a folder path.
-pub const FOLDER_PREFIX: &str = "folder.";
-/// Nesting separator inside a folder tag.
-const SEP: char = '.';
-
-/// Slugify one folder-name segment so it survives linkding's tag rules
-/// (lowercase, no spaces) and reserves `.` as our separator.
-fn slug_segment(s: &str) -> String {
-    s.trim()
-        .to_lowercase()
-        .chars()
-        .filter_map(|c| match c {
-            '.' => Some('_'), // reserve '.' for nesting
-            c if c.is_whitespace() => Some('-'),
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect()
-}
-
-/// Encode a folder path into its single linkding tag. `None` for the root.
-pub fn encode_folder(path: &[String]) -> Option<String> {
-    let segs: Vec<String> = path
-        .iter()
-        .map(|s| slug_segment(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    if segs.is_empty() {
-        return None;
-    }
-    Some(format!("{FOLDER_PREFIX}{}", segs.join(".")))
-}
-
-/// Decode a linkding tag into a folder path, or `None` for a normal tag.
-pub fn decode_folder(tag: &str) -> Option<Vec<String>> {
-    let rest = tag.strip_prefix(FOLDER_PREFIX)?;
-    let segs: Vec<String> = rest
-        .split(SEP)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .collect();
-    if segs.is_empty() {
-        None
-    } else {
-        Some(segs)
-    }
-}
-
-/// True if a tag is a reserved folder tag rather than a user tag.
-pub fn is_folder_tag(tag: &str) -> bool {
-    tag.starts_with(FOLDER_PREFIX)
-}
-
-/// Split a linkding tag list into (folder path, user tags).
-pub fn partition_tags(tags: &[String]) -> (Option<Vec<String>>, Vec<String>) {
-    let mut folder = None;
-    let mut user = Vec::new();
-    for t in tags {
-        match decode_folder(t) {
-            // Keep the deepest folder tag if several are present.
-            Some(path) => {
-                if folder
-                    .as_ref()
-                    .map(|f: &Vec<String>| path.len() > f.len())
-                    .unwrap_or(true)
-                {
-                    folder = Some(path);
-                }
-            }
-            None => user.push(t.clone()),
-        }
-    }
-    (folder, user)
-}
 
 // ---- REST client -------------------------------------------------------
 
@@ -293,7 +219,20 @@ impl Linkding {
                 .context("linkding: decoding bookmark list")?;
             out.extend(page.results);
             match page.next {
-                Some(next) if !next.is_empty() => url = next,
+                Some(next) if !next.is_empty() => {
+                    let configured = url::Url::parse(&self.base)
+                        .context("linkding: invalid configured base URL")?;
+                    let candidate = configured
+                        .join(&next)
+                        .context("linkding: invalid pagination URL")?;
+                    let same_origin = candidate.scheme() == configured.scheme()
+                        && candidate.host_str() == configured.host_str()
+                        && candidate.port_or_known_default() == configured.port_or_known_default();
+                    if !same_origin {
+                        anyhow::bail!("linkding: refused cross-origin pagination URL");
+                    }
+                    url = candidate.to_string();
+                }
                 _ => break,
             }
         }
@@ -662,6 +601,17 @@ impl Store for LinkdingStore {
             &mut self.cache.borrow_mut(),
             &slug,
         )))
+    }
+
+    fn folder_path_for_bookmark(&self, id: i64) -> Result<Option<Vec<String>>> {
+        self.ensure_loaded()?;
+        Ok(self
+            .cache
+            .borrow()
+            .bookmarks
+            .iter()
+            .find(|b| b.id == id)
+            .and_then(folder_path_of))
     }
 
     fn create_folder(&self, parent_id: Option<i64>, name: &str) -> Result<i64> {

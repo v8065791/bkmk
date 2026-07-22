@@ -38,7 +38,8 @@ fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent(USER_AGENT)
         .timeout_global(Some(TIMEOUT))
-        .max_redirects(MAX_REDIRECTS)
+        .max_redirects(0)
+        .http_status_as_error(false)
         .build()
         .into()
 }
@@ -71,24 +72,9 @@ fn is_local_host(url: &Url) -> bool {
 
 /// Fetch `url` and extract title / description / preview-image URL.
 pub fn fetch_metadata(url: &str) -> Result<Scraped> {
-    let parsed = Url::parse(url).context("invalid url")?;
-    if is_local_host(&parsed) {
-        bail!("refusing to scrape a local/internal host");
-    }
-
-    let mut resp = agent()
-        .get(url)
-        .call()
-        .with_context(|| format!("requesting {url}"))?;
-
-    let body = resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_HTML_BYTES)
-        .read_to_string()
-        .context("reading response body")?;
-
-    Ok(parse_metadata(&body, &parsed))
+    let (bytes, final_url) = fetch_bounded(url, MAX_HTML_BYTES, None, "page")?;
+    let body = String::from_utf8(bytes).context("page body is not UTF-8")?;
+    Ok(parse_metadata(&body, &final_url))
 }
 
 /// Parse metadata out of an HTML document. Split out for testability.
@@ -128,7 +114,7 @@ pub fn parse_metadata(html: &str, base: &Url) -> Scraped {
 /// cache filename to store in the database. Untrusted URLs (e.g. a page's
 /// `og:image`) are refused if they target an internal host.
 pub fn cache_image(image_url: &str, dest_dir: &std::path::Path) -> Result<String> {
-    cache_image_inner(image_url, dest_dir, false)
+    cache_image_inner(image_url, dest_dir, None)
 }
 
 /// Like [`cache_image`], but relaxes the internal-host guard for exactly one
@@ -140,27 +126,15 @@ pub fn cache_image_scoped(
     dest_dir: &std::path::Path,
     trusted_host: Option<&str>,
 ) -> Result<String> {
-    let parsed = Url::parse(image_url).context("invalid image url")?;
-    let trusted = match (trusted_host, parsed.host_str()) {
-        (Some(allowed), Some(host)) => host.eq_ignore_ascii_case(allowed),
-        _ => false,
-    };
-    cache_image_inner(image_url, dest_dir, trusted)
+    cache_image_inner(image_url, dest_dir, trusted_host)
 }
 
-fn cache_image_inner(image_url: &str, dest_dir: &std::path::Path, trusted: bool) -> Result<String> {
-    let parsed = Url::parse(image_url).context("invalid image url")?;
-    if !trusted && is_local_host(&parsed) {
-        bail!("refusing to fetch image from a local/internal host");
-    }
-
-    let mut resp = agent().get(image_url).call().context("requesting image")?;
-    let bytes = resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_IMAGE_BYTES)
-        .read_to_vec()
-        .context("downloading image")?;
+fn cache_image_inner(
+    image_url: &str,
+    dest_dir: &std::path::Path,
+    trusted_host: Option<&str>,
+) -> Result<String> {
+    let (bytes, _) = fetch_bounded(image_url, MAX_IMAGE_BYTES, trusted_host, "image")?;
 
     // Decode to validate + downscale; never persist unvalidated bytes.
     let img = image::load_from_memory(&bytes).context("decoding image")?;
@@ -175,6 +149,53 @@ fn cache_image_inner(image_url: &str, dest_dir: &std::path::Path, trusted: bool)
         .with_context(|| format!("writing {}", path.display()))?;
 
     Ok(filename)
+}
+
+/// Follow redirects ourselves so every hop is subjected to the SSRF policy.
+fn fetch_bounded(
+    raw_url: &str,
+    limit: u64,
+    trusted_host: Option<&str>,
+    kind: &str,
+) -> Result<(Vec<u8>, Url)> {
+    let client = agent();
+    let mut url = Url::parse(raw_url).context("invalid url")?;
+    for redirects in 0..=MAX_REDIRECTS {
+        if !matches!(url.scheme(), "http" | "https") {
+            bail!("refusing non-http(s) {kind} URL");
+        }
+        let trusted = matches!((trusted_host, url.host_str()), (Some(a), Some(h)) if h.eq_ignore_ascii_case(a));
+        if !trusted && is_local_host(&url) {
+            bail!("refusing to fetch {kind} from a local/internal host");
+        }
+        let mut resp = client
+            .get(url.as_str())
+            .call()
+            .with_context(|| format!("requesting {url}"))?;
+        if resp.status().is_redirection() {
+            if redirects == MAX_REDIRECTS {
+                bail!("too many redirects while requesting {kind}");
+            }
+            let location = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .context("redirect response omitted Location")?;
+            url = url.join(location).context("invalid redirect URL")?;
+            continue;
+        }
+        if !resp.status().is_success() {
+            bail!("requesting {kind} returned HTTP {}", resp.status());
+        }
+        let bytes = resp
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .with_context(|| format!("reading {kind} response body"))?;
+        return Ok((bytes, url));
+    }
+    unreachable!()
 }
 
 fn hash_str(s: &str) -> String {
